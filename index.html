@@ -1683,7 +1683,22 @@ var OBK='sched-outbox-v1',_ob=[],_obBusy=false,_obTimer=null;
 function obLoad(){try{_ob=JSON.parse(localStorage.getItem(OBK)||'[]')||[];}catch(e){_ob=[];}return _ob;}
 function obSave(){try{localStorage.setItem(OBK,JSON.stringify(_ob));}catch(e){}}
 function obKeyOf(o){var p=o.params||{};return o.kind==='rpc'?(o.name+'|'+(p.p_store||'')+'|'+(p.p_week||'')+'|'+(p.p_cell||'')+'|'+(p.p_emp||'')):('blob|'+o.locId);}
-function obPush(op){op.id=Date.now()+'-'+Math.random().toString(36).slice(2,7);op.tries=0;var k=obKeyOf(op);_ob=_ob.filter(function(o){return obKeyOf(o)!==k;});_ob.push(op);obSave();obPaint();}
+function obPush(op){
+  op.id=Date.now()+'-'+Math.random().toString(36).slice(2,7);op.tries=0;var k=obKeyOf(op);
+  /* roster changes are partial and safe to resend: fold a new one into the one still waiting
+     instead of replacing it, or the earlier change would be lost */
+  if(op.kind==='rpc'&&op.name==='mgr_apply_emp_changes'){
+    var prev=_ob.find(function(o){return obKeyOf(o)===k;});
+    if(prev)op.params=empDiffMerge(prev.params,op.params);
+  }
+  _ob=_ob.filter(function(o){return obKeyOf(o)!==k;});_ob.push(op);obSave();obPaint();
+}
+function empDiffMerge(a,b){
+  var del={},ups={},order=[];
+  (a.p_delete||[]).concat(b.p_delete||[]).forEach(function(id){del[id]=1;});
+  (a.p_upsert||[]).concat(b.p_upsert||[]).forEach(function(e){if(!(e.id in ups))order.push(e.id);ups[e.id]=e;});
+  return {p_store:b.p_store,p_upsert:order.filter(function(id){return !del[id];}).map(function(id){return ups[id];}),p_delete:Object.keys(del)};
+}
 function obDone(id){_ob=_ob.filter(function(o){return o.id!==id;});obSave();obPaint();}
 async function obRun(op){
   if(op.kind==='rpc'){var r=await sb.rpc(op.name,op.params);if(r&&r.error)throw r.error;return;}
@@ -1752,17 +1767,18 @@ function empsSnap(list){return JSON.parse(JSON.stringify(list||[]));}
 async function empsWrite(locId,desc){
   var lo=S.locations.find(function(l){return l.id===locId;})||{};
   var cur=(lo.employees||[]);
-  if(isOwner(locId)){
-    await obQueueRpc('set_employees',{p_store:locId,p_emps:cur});
-    S._empsCloud=S._empsCloud||{};S._empsCloud[locId]=empsSnap(cur);
-    return;
-  }
-  /* co-owner / manager: send only the employees that changed since the last cloud list. the server
-     merges them into its CURRENT list, so a stale roster on this phone can neither block the save
-     nor bring back someone who was removed elsewhere */
+  /* send only the employees that changed since the last cloud list. the server merges them into
+     its CURRENT list, so a stale roster on this phone can neither block the save, nor drop someone
+     another member added, nor bring back someone who was removed elsewhere */
   var base={};(((S._empsCloud||{})[locId])||[]).forEach(function(e){base[e.id]=JSON.stringify(e);});
   var ups=cur.filter(function(e){return base[e.id]!==JSON.stringify(e);});
   if(!ups.length)return;
+  if(isOwner(locId)){
+    /* the owner's change goes through the outbox, so it is retried if the phone is offline */
+    S._empsCloud=S._empsCloud||{};S._empsCloud[locId]=empsSnap(cur);
+    await obQueueRpc('mgr_apply_emp_changes',{p_store:locId,p_upsert:ups,p_delete:[]});
+    return;
+  }
   var res;
   try{res=await sb.rpc('mgr_apply_emp_changes',{p_store:locId,p_upsert:ups,p_delete:[]});}
   catch(e){res={error:e};}
@@ -2761,8 +2777,8 @@ document.getElementById('btnDelEmp').onclick=async()=>{
   if(!canManage(S.cur)){toast('מחיקת עובד מותרת לבעלים או לשותף בלבד');return;}
   if(!(await askConfirm('למחוק את העובד? השיבוצים שלו יוסרו.')))return;
   const locId=S.cur,id=editEmpId;
+  /* the server removes the employee and their shifts from its current data */
   if(!isOwner(locId)){
-    /* co-owner: the server removes the employee and their shifts from its current data */
     let res;
     try{res=await sb.rpc('mgr_apply_emp_changes',{p_store:locId,p_upsert:[],p_delete:[id]});}catch(e){res={error:e};}
     const d=res&&res.data,m=(res&&res.error&&(res.error.message||res.error.hint))||'';
@@ -2772,7 +2788,9 @@ document.getElementById('btnDelEmp').onclick=async()=>{
   }
   loc().employees=loc().employees.filter(e=>e.id!==id);
   dropEmpShifts(locId,id);
-  save(false);openEmployees();cloudSaveBranch(locId).catch(function(){});
+  S._empsCloud=S._empsCloud||{};S._empsCloud[locId]=empsSnap(loc().employees);
+  save(false);openEmployees();
+  obQueueRpc('mgr_apply_emp_changes',{p_store:locId,p_upsert:[],p_delete:[id]}).catch(function(){});
 };
 function dropEmpShifts(locId,id){
   const ws=S.sched[locId]||{};Object.values(ws).forEach(w=>{Object.keys(w).forEach(k=>{w[k]=w[k].filter(c=>c.empId!==id);});});
