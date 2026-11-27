@@ -1007,8 +1007,7 @@ function applyApproved(c){
     var emps=(loc()||{}).employees||[];
     var e=emps.find(function(x){return x.id===c.emp_id;});
     if(!e){toast('העובד לא נמצא ברשימה');return;}
-    if(!isOwner(S.cur)){toast('אושר — רישום החופשה בכרטיס העובד ממתין לאישור בעל העסק');}
-    else{toast('החופשה נרשמה לעובד ✓');}
+    toast('החופשה נרשמה לעובד ✓');
     e.vac=(e.vac||[]).concat([{from:c.date_from,to:c.date_to}]);save({t:'emps'});
     return;
   }
