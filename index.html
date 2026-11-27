@@ -1679,7 +1679,13 @@ function renderThemes(){
 try{themeApply(themeGet());}catch(e){}
 /* ---------- Sync outbox: retry failed cloud writes + visible status ---------- */
 var OBK='sched-outbox-v1',_ob=[],_obBusy=false,_obTimer=null;
-function obLoad(){try{_ob=JSON.parse(localStorage.getItem(OBK)||'[]')||[];}catch(e){_ob=[];}return _ob;}
+function obLoad(){
+  try{_ob=JSON.parse(localStorage.getItem(OBK)||'[]')||[];}catch(e){_ob=[];}
+  /* a full-roster save left over from the old version: the function is gone, and the stale list
+     would undo others' changes, so drop it rather than let it block the queue */
+  _ob=_ob.filter(function(o){return !(o&&o.kind==='rpc'&&o.name==='set_employees');});
+  return _ob;
+}
 function obSave(){try{localStorage.setItem(OBK,JSON.stringify(_ob));}catch(e){}}
 function obKeyOf(o){var p=o.params||{};return o.kind==='rpc'?(o.name+'|'+(p.p_store||'')+'|'+(p.p_week||'')+'|'+(p.p_cell||'')+'|'+(p.p_emp||'')):('blob|'+o.locId);}
 function obPush(op){
