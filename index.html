@@ -1747,17 +1747,24 @@ async function cloudWrite(locId,desc){
     remoteOK=true;
   }catch(e){remoteOK=false;}
 }
+/* a deep copy: editing an employee in place must never also change the last-known cloud list */
+function empsSnap(list){return JSON.parse(JSON.stringify(list||[]));}
 async function empsWrite(locId,desc){
   var lo=S.locations.find(function(l){return l.id===locId;})||{};
   var cur=(lo.employees||[]);
   if(isOwner(locId)){
     await obQueueRpc('set_employees',{p_store:locId,p_emps:cur});
-    S._empsCloud=S._empsCloud||{};S._empsCloud[locId]=cur.slice();
+    S._empsCloud=S._empsCloud||{};S._empsCloud[locId]=empsSnap(cur);
     return;
   }
-  var proposed=cur.slice();
+  /* co-owner / manager: send only the employees that changed since the last cloud list. the server
+     merges them into its CURRENT list, so a stale roster on this phone can neither block the save
+     nor bring back someone who was removed elsewhere */
+  var base={};(((S._empsCloud||{})[locId])||[]).forEach(function(e){base[e.id]=JSON.stringify(e);});
+  var ups=cur.filter(function(e){return base[e.id]!==JSON.stringify(e);});
+  if(!ups.length)return;
   var res;
-  try{res=await sb.rpc('mgr_set_employees',{p_store:locId,p_emps:proposed});}
+  try{res=await sb.rpc('mgr_apply_emp_changes',{p_store:locId,p_upsert:ups,p_delete:[]});}
   catch(e){res={error:e};}
   var d=res&&res.data;
   if(res&&res.error){
@@ -1766,18 +1773,18 @@ async function empsWrite(locId,desc){
     toast('השמירה נכשלה'+(m?' — '+m:' — נסה שוב'));
     return;
   }
-  if(d&&d.ok===false){
-    revertEmps(locId);
-    toast(d.reason==='delete_blocked'
-      ? 'מחיקת עובד מותרת לבעלים בלבד'+(d.who?(' ('+d.who+')'):'')
-      : 'הפעולה לא אושרה');
-    return;
-  }
-  S._empsCloud=S._empsCloud||{};S._empsCloud[locId]=proposed.slice();
+  if(!d||d.ok===false){revertEmps(locId);toast('הפעולה לא אושרה');return;}
+  setCloudEmps(locId,d.employees);
+}
+/* take the server's current list (it may hold changes made by others) and show it */
+function setCloudEmps(locId,list){
+  if(!Array.isArray(list))return;
+  S._empsCloud=S._empsCloud||{};S._empsCloud[locId]=empsSnap(list);
+  revertEmps(locId);
 }
 function revertEmps(locId){
   var lo=S.locations.find(function(l){return l.id===locId;})||{};
-  lo.employees=(S._empsCloud&&S._empsCloud[locId])?S._empsCloud[locId].slice():[];
+  lo.employees=empsSnap((S._empsCloud||{})[locId]);
   try{localStorage.setItem('sched-v1',JSON.stringify(S));}catch(e){}
   if(S.cur===locId&&typeof render==='function')render();
   var es=document.getElementById('empSheet');
@@ -1819,7 +1826,7 @@ function startRealtime(){
         if(!locObj)return;
         var d=row.data||{};
         if('name' in d && d.name)locObj.name=d.name;
-        if('employees' in d){locObj.employees=d.employees||[];S._empsCloud=S._empsCloud||{};S._empsCloud[id]=(d.employees||[]).slice();}
+        if('employees' in d){locObj.employees=d.employees||[];S._empsCloud=S._empsCloud||{};S._empsCloud[id]=empsSnap(d.employees);}
         S.sched[id]=d.sched||{};
         S.avail[id]=d.avail||{};
         S.fixed=S.fixed||{};S.fixed[id]=d.fixed||{};
@@ -1884,7 +1891,7 @@ async function cloudLoad(){
     S.sched[st.id]=b.sched||{};
     S.avail[st.id]=b.avail||{};
     S.fixed[st.id]=b.fixed||{};
-    if(!S._empsCloud)S._empsCloud={};S._empsCloud[st.id]=(b.employees||[]).slice();
+    if(!S._empsCloud)S._empsCloud={};S._empsCloud[st.id]=empsSnap(b.employees);
   });
   try{
     const {data:{user}}=await sb.auth.getUser();
@@ -2751,13 +2758,26 @@ document.getElementById('btnSaveEmp').onclick=()=>{
   save({t:'emps'});openEmployees();
 };
 document.getElementById('btnDelEmp').onclick=async()=>{
+  if(!canManage(S.cur)){toast('מחיקת עובד מותרת לבעלים או לשותף בלבד');return;}
   if(!(await askConfirm('למחוק את העובד? השיבוצים שלו יוסרו.')))return;
-  if(!isOwner(S.cur)){toast('מחיקת עובד מותרת לבעלים בלבד');return;}
-  loc().employees=loc().employees.filter(e=>e.id!==editEmpId);
-  const ws=S.sched[S.cur]||{};Object.values(ws).forEach(w=>{Object.keys(w).forEach(k=>{w[k]=w[k].filter(c=>c.empId!==editEmpId);});});
-  const fx=(S.fixed||{})[S.cur]||{};Object.keys(fx).forEach(k=>{fx[k]=fx[k].filter(c=>c.empId!==editEmpId);});
-  save(false);openEmployees();cloudSaveBranch(S.cur).catch(function(){});
+  const locId=S.cur,id=editEmpId;
+  if(!isOwner(locId)){
+    /* co-owner: the server removes the employee and their shifts from its current data */
+    let res;
+    try{res=await sb.rpc('mgr_apply_emp_changes',{p_store:locId,p_upsert:[],p_delete:[id]});}catch(e){res={error:e};}
+    const d=res&&res.data,m=(res&&res.error&&(res.error.message||res.error.hint))||'';
+    if(!d||d.ok===false||(res&&res.error)){toast('המחיקה נכשלה'+(m?' — '+m:' — נסה שוב'));return;}
+    dropEmpShifts(locId,id);setCloudEmps(locId,d.employees);openEmployees();
+    return;
+  }
+  loc().employees=loc().employees.filter(e=>e.id!==id);
+  dropEmpShifts(locId,id);
+  save(false);openEmployees();cloudSaveBranch(locId).catch(function(){});
 };
+function dropEmpShifts(locId,id){
+  const ws=S.sched[locId]||{};Object.values(ws).forEach(w=>{Object.keys(w).forEach(k=>{w[k]=w[k].filter(c=>c.empId!==id);});});
+  const fx=(S.fixed||{})[locId]||{};Object.keys(fx).forEach(k=>{fx[k]=fx[k].filter(c=>c.empId!==id);});
+}
 
 /* ---- Members / permissions (phase 2) ---- */
 function openManage(){
